@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import -- hashes inputs with node:crypto and sizes the budget with node:os.
+// oxlint-disable effecttsgo/node-builtin-import -- hashes inputs and shares the OS memory budget across worktrees using SQLite.
 // Runs CI's fast checks for this branch's changes: format of the
 // changed files, knip, generated GraphQL operations, i18n catalogs, lint and type check of the
 // affected packages and their dependents, the test files beside the changed files, and
@@ -22,6 +22,7 @@
 // run's summary.
 import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
+import * as NodeSqlite from "node:sqlite";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -44,12 +45,12 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
 
-const GiB = 1024 ** 3;
+const bytesPerStep = 6 * 1024 ** 3;
 
 // A typecheck or test step can take several cores and gigabytes of memory, so
 // allow one step per two cores and per 6 GiB of available memory.
 export const defaultConcurrency = (cores: number, availableBytes: number) =>
-  Math.max(1, Math.min(Math.floor(cores / 2), Math.floor(availableBytes / (6 * GiB))));
+  Math.max(1, Math.min(Math.floor(cores / 2), Math.floor(availableBytes / bytesPerStep)));
 
 export type Outcome = "pass" | "FAIL" | "TIMEOUT";
 
@@ -199,6 +200,65 @@ const gitPaths = (cwd: string, command: "diff" | "ls-files", args: ReadonlyArray
   git(cwd, [command, "-z", ...args]).pipe(
     Effect.map((stdout) => stdout.toString().split("\0").filter(Boolean)),
   );
+
+// Node can report host memory in an unlimited systemd scope whose parent slice throttles it.
+const linuxMemoryBudget = Effect.fn("checkChanged.linuxMemoryBudget")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const read = (file: string) => fs.readFileString(file).pipe(Effect.orElseSucceed(() => ""));
+  const group = /^0::(\/.*)$/m.exec(yield* read("/proc/self/cgroup"))?.[1];
+  let capacity = Infinity;
+  let available = process.availableMemory();
+  if (!group) return { capacity, available };
+
+  const limit = (file: string) =>
+    read(file).pipe(Effect.map((s) => (/^\d+$/.test(s.trim()) ? Number(s) : Infinity)));
+  let dir = path.resolve("/", group);
+  while (true) {
+    const base = path.join("/sys/fs/cgroup", dir);
+    const ceiling = Math.min(
+      yield* limit(`${base}/memory.high`),
+      yield* limit(`${base}/memory.max`),
+    );
+    if (Number.isFinite(ceiling)) {
+      capacity = Math.min(capacity, ceiling);
+      const current = Number(yield* read(`${base}/memory.current`));
+      const stat = yield* read(`${base}/memory.stat`);
+      const inactive = Number(/^inactive_file (\d+)$/m.exec(stat)?.[1] ?? 0);
+      available = Math.min(available, ceiling - Math.max(0, current - inactive));
+    }
+    if (dir === "/") break;
+    dir = path.dirname(dir);
+  }
+  return { capacity, available };
+});
+
+// A single-slot slice cannot fit two independent runs. SQLite releases the lock even on SIGKILL.
+const acquireCheckSlot = Effect.fn("checkChanged.acquireCheckSlot")(function* (root: string) {
+  const path = yield* Path.Path;
+  const common = yield* git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const file = path.join(common.toString().trimEnd(), "check-changed.sqlite");
+  const lockError = (cause: unknown) => `check:changed: cannot lock ${file}: ${String(cause)}`;
+  const db = yield* Effect.acquireDisposable(
+    Effect.try({ try: () => new NodeSqlite.DatabaseSync(file), catch: lockError }),
+  );
+  const acquire = Effect.try({
+    try: () => db.exec("BEGIN IMMEDIATE"),
+    catch: (cause) =>
+      cause instanceof Error && "errcode" in cause && cause.errcode === 5
+        ? "SQLITE_BUSY"
+        : lockError(cause),
+  });
+  let waiting = false;
+  while (true) {
+    const result = yield* Effect.result(acquire);
+    if (result._tag === "Success") return waiting;
+    if (result.failure !== "SQLITE_BUSY") return yield* Effect.fail(result.failure);
+    if (!waiting) yield* Console.log("check:changed: waiting for another worktree to finish");
+    waiting = true;
+    yield* Effect.sleep("1 second");
+  }
+});
 
 // Ignored files that checks read: generated sources, declarations, and env files.
 const generatedInput = /(^|\/)\.(generated|astro)\//;
@@ -351,17 +411,8 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   const root = yield* path.fromFileUrl(new URL("..", import.meta.url));
   const inRoot = (file: string) => path.join(root, file);
 
-  // macOS counts its file cache as used, so available memory there would
-  // starve a large Mac. Elsewhere availableMemory() honors a cgroup limit.
   const platform = yield* HostProcess.Platform;
-  const concurrency = Option.getOrElse(
-    yield* override("concurrency", input.concurrency, "CHECK_CHANGED_CONCURRENCY"),
-    () =>
-      defaultConcurrency(
-        NodeOS.availableParallelism(),
-        platform === "darwin" ? NodeOS.totalmem() : process.availableMemory(),
-      ),
-  );
+  const requested = yield* override("concurrency", input.concurrency, "CHECK_CHANGED_CONCURRENCY");
   const timeoutSeconds = Option.getOrElse(
     yield* override("timeout", input.timeout, "CHECK_CHANGED_TIMEOUT"),
     () => 900,
@@ -457,6 +508,21 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     yield* Console.log("  cache: hit");
     return true;
   }
+
+  const linux = platform === "linux" ? yield* linuxMemoryBudget() : undefined;
+  if (linux && linux.capacity < 2 * bytesPerStep && (yield* acquireCheckSlot(root))) {
+    // Edits made while queued must be included in the plan as well as its cache key.
+    snapshot = yield* inputSnapshot;
+    files = yield* listChangedFiles;
+    if (files.length === 0) return true;
+  }
+  // macOS counts its file cache as used, so available memory there would starve a large Mac.
+  const concurrency = Option.getOrElse(requested, () =>
+    defaultConcurrency(
+      NodeOS.availableParallelism(),
+      linux?.available ?? (platform === "darwin" ? NodeOS.totalmem() : process.availableMemory()),
+    ),
+  );
 
   // Output is piped, so keep the colors a terminal would get.
   const env = process.stdout.isTTY ? { FORCE_COLOR: "1" } : {};
@@ -809,6 +875,7 @@ export const checkChangedCommand = Command.make(
   },
   (input) =>
     checkChanged(input).pipe(
+      Effect.scoped,
       Effect.catch((message) => Console.error(message).pipe(Effect.as(false))),
       // exitCode, not a failed exit: runMain calls process.exit() on failure, and
       // piped stdout is asynchronous on macOS, so it would cut off step output.
